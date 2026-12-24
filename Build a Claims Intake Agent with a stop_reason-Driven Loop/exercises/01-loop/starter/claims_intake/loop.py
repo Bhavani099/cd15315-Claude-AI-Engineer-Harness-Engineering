@@ -1,15 +1,16 @@
 """The agentic loop.
 
 The defining contract:
-- Control flow is driven by `response.stop_reason`.
+- Control flow is driven by response.stop_reason.
 - Loop continues iff stop_reason == "tool_use".
 - Loop returns iff stop_reason == "end_turn".
 - Any other stop_reason raises UnexpectedStopReason.
 
-No string-membership tests against assistant text drive control flow here.
-No integer-literal iteration cap is the primary stopping mechanism.
-A Budget (token + wall-clock, sourced from config) is the safety net and raises
-BudgetExceeded if hit — it never silently truncates.
+No string-membership tests against assistant text drive control flow.
+No hardcoded iteration cap is used.
+
+Budget is the safety mechanism and raises BudgetExceeded
+when its configured limits are reached.
 """
 
 import time
@@ -22,12 +23,11 @@ from claims_intake.tracer import Tracer
 
 
 class UnexpectedStopReason(Exception):
+    """Raised when the model returns an unsupported stop reason."""
     pass
 
 
 ToolExecutor = Callable[[str, dict[str, Any]], str]
-"""Takes (tool_name, tool_input) and returns the tool_result content as a string.
-Errors are returned as a serialized JSON string with is_error=true; never raised."""
 
 
 class MessagesClient(Protocol):
@@ -55,12 +55,10 @@ def run(
     tracer: Tracer,
     max_tokens: int = 4096,
 ) -> FinalState:
-    """Run the agentic loop until the model returns stop_reason == "end_turn".
+    """Run the agentic loop until stop_reason is end_turn."""
 
-    The loop condition is `response.stop_reason == "tool_use"` — nothing else.
-    There is no `while turn < N` cap. The Budget object is the safety mechanism.
-    """
     working_messages = list(messages)
+
     turn = 0
     total_input = 0
     total_output = 0
@@ -84,38 +82,77 @@ def run(
         total_output += output_tokens
         budget.record_input_tokens(input_tokens)
 
-        # TODO:Build a trace record for this turn and write it.
-        # The record is a dict with these keys:
-        #     turn:           the turn counter
-        #     stop_reason:    response.stop_reason
-        #     tool_calls:     a list of {id, name, input} dicts, one per tool_use block
-        #                     in response.content (skip non-tool_use blocks)
-        #     latency_ms:     round(latency_ms, 1)
-        #     input_tokens:   input_tokens
-        #     output_tokens:  output_tokens
-        # Call `tracer.write(record)`.
+        # Collect tool calls for tracing
+        tool_calls = []
 
-        # TODO:Triage on response.stop_reason. The whole point of the
-        # agentic loop is that THIS is what drives control flow — not the message text,
-        # not a turn count, not the presence of a magic string.
-        #
-        # Case 1: response.stop_reason == "end_turn"
-        #   Append the assistant turn to working_messages:
-        #       {"role": "assistant", "content": response.content}
-        #   Return a FinalState carrying working_messages, the running token totals,
-        #   the turn count, and the final assistant content.
-        #
-        # Case 2: response.stop_reason == "tool_use"
-        #   Append the assistant turn to working_messages (same shape as Case 1).
-        #   For every tool_use block in response.content, call
-        #       tool_executor(block.name, dict(block.input))
-        #   and collect the result into a tool_result block:
-        #       {"type": "tool_result", "tool_use_id": block.id, "content": <result>}
-        #   ALL of these tool_result blocks go into ONE user turn together — not one
-        #   user turn per tool. Append that single user turn to working_messages and
-        #   `continue` the loop.
-        #
-        # Case 3: anything else
-        #   Raise UnexpectedStopReason naming the turn and the offending stop_reason.
-        #   Do NOT silently retry, do NOT guess, do NOT treat max_tokens as success.
-        raise NotImplementedError("Exercise 1: implement the stop_reason triage")
+        for block in response.content:
+            if block.type == "tool_use":
+                tool_calls.append({
+                    "id": block.id,
+                    "name": block.name,
+                    "input": dict(block.input),
+                })
+
+        # Write trace record
+        record = {
+            "turn": turn,
+            "stop_reason": response.stop_reason,
+            "tool_calls": tool_calls,
+            "latency_ms": round(latency_ms, 1),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+
+        tracer.write(record)
+
+        # Case 1: Model completed the response
+        if response.stop_reason == "end_turn":
+            working_messages.append({
+                "role": "assistant",
+                "content": response.content,
+            })
+
+            return FinalState(
+                messages=working_messages,
+                total_input_tokens=total_input,
+                total_output_tokens=total_output,
+                turn_count=turn,
+                final_content=response.content,
+            )
+
+        # Case 2: Model requested tool execution
+        elif response.stop_reason == "tool_use":
+            working_messages.append({
+                "role": "assistant",
+                "content": response.content,
+            })
+
+            tool_results = []
+
+            for block in response.content:
+                if block.type == "tool_use":
+                    result = tool_executor(
+                        block.name,
+                        dict(block.input),
+                    )
+
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": result,
+                    })
+
+            # Add all tool results in one user message
+            working_messages.append({
+                "role": "user",
+                "content": tool_results,
+            })
+
+            continue
+
+        # Case 3: Unexpected stop reason
+        else:
+            raise UnexpectedStopReason(
+                f"Turn {turn}: unexpected stop_reason "
+                f"{response.stop_reason!r}"
+            )
